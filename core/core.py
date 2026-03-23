@@ -2,18 +2,33 @@
 # -*- coding: utf-8 -*-
 """
 Core模块 - 核心模拟逻辑
+
+AtellicaCore 通过 mixin 模式将功能分散到多个模块中：
+- StatusMixin: 仪器状态管理（status_mixin.py）
+- InventoryMixin: 测试项目和耗材库存管理（inventory_mixin.py）
+- QueueMixin: 样本装载队列管理（queue_mixin.py）
+- WorkflowMixin: 样本工作流处理（workflow_mixin.py）
 """
 
 import threading
 import time
 import random
 from collections import defaultdict
-import sqlite3
-import os
 import datetime
 
+from core.models import LockedCarrier, LoadUnloadResult
+from core.constants import (
+    RemoteControlStatus, LockOwnership,
+    LoadUnloadCommandStatus, SampleProcessingStatus, CarrierOccupancy,
+)
+from core.repository import SampleRepository
+from core.status_mixin import StatusMixin
+from core.inventory_mixin import InventoryMixin
+from core.queue_mixin import QueueMixin
+from core.workflow_mixin import WorkflowMixin
 
-class AtellicaCore:
+
+class AtellicaCore(StatusMixin, InventoryMixin, QueueMixin, WorkflowMixin):
     """Atellica核心模拟逻辑"""
     
     def __init__(self, config_manager, logger):
@@ -86,88 +101,34 @@ class AtellicaCore:
         self.result_thread = threading.Thread(target=self._generate_results_loop, daemon=True)
         self.result_thread.start()
         
-        # 初始化SQLite数据库
-        self._init_database()
+        # 初始化数据库仓库
+        self.repo = SampleRepository('data', self.logger)
         
         # 从数据库初始化样本数据
         self._initialize_from_database()
         
         self.logger.info("AtellicaCore initialized successfully")
     
-    def _init_database(self):
-        """初始化SQLite数据库，创建on_board_samples表
-        """
-        try:
-            # 创建数据库目录（如果不存在）
-            db_dir = 'data'
-            if not os.path.exists(db_dir):
-                os.makedirs(db_dir)
-            
-            # 数据库文件路径
-            db_path = os.path.join(db_dir, 'atellica.db')
-            
-            # 创建数据库连接
-            conn = sqlite3.connect(db_path)
-            cursor = conn.cursor()
-            
-            # 创建on_board_samples表
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS on_board_samples (
-                    sample_id TEXT PRIMARY KEY,
-                    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-                    load_time DATETIME NOT NULL
-                )
-            ''')
-            
-            # 创建locked_carrier_info表
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS locked_carrier_info (
-                    interface_positions TEXT PRIMARY KEY,
-                    sample_id TEXT,
-                    carrier_occupancy INTEGER
-                )
-            ''')
-            
-            # 提交事务并关闭连接
-            conn.commit()
-            conn.close()
-            
-            self.logger.info(f"Database initialized successfully at {db_path}")
-            
-        except sqlite3.Error as e:
-            self.logger.error(f"Error initializing database: {str(e)}")
-        except Exception as e:
-            self.logger.error(f"Unexpected error initializing database: {str(e)}")
-    
     def _initialize_from_database(self):
         """从数据库初始化样本数据
         
-        应用启动时，查询on_board_samples表，初始化样本数据和相关变量
+        应用启动时，通过 Repository 查询数据，初始化样本数据和相关变量
         """
         try:
             self.logger.info("开始从数据库初始化样本数据...")
             
-            # 建立数据库连接
-            conn = self._get_db_connection()
-            cursor = conn.cursor()
+            # 加载在线样本
+            records = self.repo.load_all_samples()
             
-            # 查询on_board_samples表
-            cursor.execute("SELECT sample_id, load_time FROM on_board_samples")
-            records = cursor.fetchall()
-            
-            # 处理查询结果
             if records:
                 self.logger.info(f"发现 {len(records)} 条样本记录")
                 
-                # 提取所有sample_id并存储到self.samples
                 for record in records:
                     sample_id = record[0]
                     load_time = record[1]
                     
-                    # 尝试将load_time转换为时间戳
                     try:
                         if isinstance(load_time, str):
-                            # 解析时间字符串
                             load_time_obj = datetime.datetime.strptime(load_time, '%Y-%m-%d %H:%M:%S')
                             load_time_timestamp = load_time_obj.timestamp()
                         else:
@@ -176,7 +137,6 @@ class AtellicaCore:
                         self.logger.warning(f"解析load_time失败: {e}，使用当前时间")
                         load_time_timestamp = time.time()
                     
-                    # 存储样本信息
                     self.samples[sample_id] = {
                         'sample_id': sample_id,
                         'status': 'completed',
@@ -185,7 +145,6 @@ class AtellicaCore:
                         'timestamp': load_time_timestamp
                     }
                 
-                # 初始化变量
                 total_records = len(records)
                 self.on_board_tube_count = total_records
                 self.completed_tube_count = total_records
@@ -194,31 +153,15 @@ class AtellicaCore:
                 self.logger.info(f"初始化完成: on_board_tube_count={self.on_board_tube_count}, completed_tube_count={self.completed_tube_count}, return_ready_count={self.return_ready_count}")
             else:
                 self.logger.info("on_board_samples表中无记录")
-                # 确保变量初始化为0
                 self.on_board_tube_count = 0
                 self.completed_tube_count = 0
             
-            # 查询locked_carrier_info表，初始化lock_ownership
+            # 初始化 lock_ownership
             self.logger.info("开始初始化lock_ownership...")
             
             try:
-                # 查询locked_carrier_info表
-                cursor.execute("SELECT interface_positions FROM locked_carrier_info")
-                locked_records = cursor.fetchall()
+                locked_positions = self.repo.load_locked_carriers()
                 
-                # 提取所有锁定的接口位置
-                locked_positions = []
-                for record in locked_records:
-                    # 从interface_positions中提取数字部分，如"IP0" -> 0
-                    try:
-                        position_str = record[0]
-                        if position_str.startswith('IP'):
-                            position_idx = int(position_str[2:])
-                            locked_positions.append(position_idx)
-                    except (ValueError, IndexError) as e:
-                        self.logger.warning(f"解析接口位置失败: {e}")
-                
-                # 初始化lock_ownership
                 interface_count = self.interface_positions
                 new_lock_ownership = []
                 
@@ -233,21 +176,11 @@ class AtellicaCore:
                 
             except Exception as e:
                 self.logger.warning(f"初始化lock_ownership失败: {e}，使用默认值")
-                # 保持默认值不变
-            
-            # 关闭连接
-            conn.close()
             
             self.logger.info("从数据库初始化样本数据完成")
             
-        except sqlite3.Error as e:
-            self.logger.error(f"数据库初始化错误: {str(e)}")
-            # 确保变量初始化为默认值
-            self.on_board_tube_count = 0
-            self.completed_tube_count = 0
         except Exception as e:
             self.logger.error(f"初始化过程中的意外错误: {str(e)}")
-            # 确保变量初始化为默认值
             self.on_board_tube_count = 0
             self.completed_tube_count = 0
     
@@ -485,7 +418,7 @@ class AtellicaCore:
             del self.samples[sample_id]
             
             # 从数据库中删除样本记录
-            self._delete_sample_from_db(sample_id)
+            self.repo.delete_sample(sample_id)
             
             return True
     
@@ -498,1052 +431,74 @@ class AtellicaCore:
         with self.sample_lock:
             return self.samples.copy()
     
-    def update_automation_interface_status(self, status):
-        """更新自动化接口状态
+    def _find_unloadable_sample(self, sample_id=None):
+        """查找可卸载的样本
+        
+        优先检查指定的sample_id，若不符合条件则遍历查找第一个符合条件的样本。
+        注意：此方法应在持有sample_lock的情况下调用。
         
         Args:
-            status: 状态值（1: Green, 3: Red，4: Critical）
-        """
-        with self.status_lock:
-            if self.automation_interface_status == status:
-                return
-            self.automation_interface_status = status
-            self.logger.info(f"Updated automation interface status to {status}")
-        
-        # 调用LAS服务器的send_instrument_health_response方法
-        if hasattr(self, 'las_server') and self.las_server:
-            self.las_server.send_instrument_health_response()
-    
-    def update_instrument_process_status(self, status):
-        """更新仪器处理状态
-        
-        Args:
-            status: 状态值（1: Green, 2: Yellow, 3: Red）
-        """
-        with self.status_lock:
-            if self.instrument_process_status == status:
-                return
-            self.instrument_process_status = status
-            self.logger.info(f"Updated instrument process status to {status}")
-    
-    def update_lis_connection_status(self, status):
-        """更新LIS连接状态
-        
-        Args:
-            status: 状态值（1: Connected, 2: Disconnected）
-        """
-        with self.status_lock:
-            if self.lis_connection_status == status:
-                return
-            self.lis_connection_status = status
-            self.logger.info(f"Updated LIS connection status to {status}")
-
-        # 调用LAS服务器的send_instrument_health_response方法
-        if hasattr(self, 'las_server') and self.las_server:
-            self.las_server.send_instrument_health_response()
-    
-    def update_remote_control_status(self, ip_index, status):
-        """更新远程控制状态
-        
-        Args:
-            ip_index: 接口位置索引（0或1）
-            status: 状态值
-        """
-        with self.status_lock:
-            if 0 <= ip_index < len(self.remote_control_status):
-                if self.remote_control_status[ip_index] == status:
-                    return
-                self.remote_control_status[ip_index] = status
-                self.logger.info(f"Updated remote control status for IP{ip_index} to {status}")
-
-        # 调用LAS服务器的send_instrument_health_response方法
-        if hasattr(self, 'las_server') and self.las_server:
-            self.las_server.send_instrument_health_response()
-    
-    def update_lock_ownership(self, ip_index, ownership):
-        """更新锁所有权
-        
-        Args:
-            ip_index: 接口位置索引（0或1）
-            ownership: 所有权值（1: Locked by Instrument, 2: Not Locked by Instrument）
-        """
-        with self.status_lock:
-            if 0 <= ip_index < len(self.lock_ownership):
-                self.lock_ownership[ip_index] = ownership
-                self.logger.info(f"Updated lock ownership for IP{ip_index} to {ownership}")
-    
-    def get_load_unload_command_status(self, interface_positions):
-        """获取装载/卸载命令状态
-        
-        Args:
-            interface_positions: 接口位置（0或1）
+            sample_id: 可选的指定样本ID，优先检查
             
         Returns:
-            int: 命令状态码（1、2、3或5）
+            str or None: 可卸载样本的ID，未找到则返回None
         """
-        with self.status_lock:
-            if self.automation_interface_status == 4:
-                return 2
-            elif self.automation_interface_status == 3:
-                return 3
-            elif self.remote_control_status[interface_positions] == 1:
-                return 5
-            else:
-                return 1
-    
-    def get_instrument_health(self):
-        """获取仪器健康状态
+        # 优先检查指定的sample_id
+        if sample_id and sample_id in self.samples:
+            sample = self.samples[sample_id]
+            if sample['status'] == 'completed' and 'unloaded' not in sample and sample.get('ready_for_unload', False):
+                return sample_id
         
-        Returns:
-            dict: 仪器健康状态
-        """
-        with self.status_lock:
-            return {
-                'automation_interface_status': self.automation_interface_status,
-                'instrument_process_status': self.instrument_process_status,
-                'lis_connection_status': self.lis_connection_status,
-                'interface_positions': self.interface_positions,
-                'remote_control_status': self.remote_control_status.copy(),
-                'lock_ownership': self.lock_ownership.copy(),
-                'processing_backlog': self.processing_backlog,
-                'sample_acquisition_delay': self.sample_acquisition_delay,
-                'on_board_tube_count': self.on_board_tube_count,
-                'completed_tube_count': self.completed_tube_count
-            }
+        # 遍历查找第一个符合条件的样本
+        for sid, sample in self.samples.items():
+            if sample['status'] == 'completed' and 'unloaded' not in sample and sample.get('ready_for_unload', False):
+                return sid
+        
+        return None
     
-    def update_test_inventory(self, test_name, count=None, status=None):
-        """更新测试项目库存
+    def _perform_unload(self, target_sample_id, interface_position_index):
+        """执行样本卸载操作
+        
+        注意：此方法应在持有sample_lock的情况下调用。
         
         Args:
-            test_name: 测试项目名称
-            count: 可用测试数量（可选）
-            status: 状态（可选）
-            
-        Returns:
-            bool: 是否成功更新
-        """
-        with self.inventory_lock:
-            for test in self.test_inventory['tests']:
-                if test['name'] == test_name:
-                    if count is not None:
-                        test['count'] = count
-                        # 根据数量自动更新状态
-                        threshold = self.test_inventory['threshold']
-                        if count == 0:
-                            test['status'] = 3  # Red
-                        elif count < threshold:
-                            test['status'] = 2  # Yellow
-                        else:
-                            test['status'] = 1  # Green
-                    
-                    if status is not None:
-                        test['status'] = status
-                    
-                    self.logger.info(f"Updated test inventory: {test_name} - count: {test['count']}, status: {test['status']}")
-                    return True
-            
-            self.logger.error(f"Test {test_name} not found in inventory")
-            return False
-    
-    def add_test_inventory(self, test_name, count, status):
-        """添加测试项目库存
-        
-        Args:
-            test_name: 测试项目名称
-            count: 可用测试数量
-            status: 状态（1: Green, 2: Yellow, 3: Red）
-            
-        Returns:
-            bool: 是否成功添加
-        """
-        with self.inventory_lock:
-            for test in self.test_inventory['tests']:
-                if test['name'] == test_name:
-                    self.logger.error(f"Test {test_name} already exists in inventory")
-                    return False
-            
-            new_test = {
-                'name': test_name,
-                'count': count,
-                'status': status
-            }
-            self.test_inventory['tests'].append(new_test)
-            self.logger.info(f"Added test inventory: {test_name} - count: {count}, status: {status}")
-            return True
-    
-    def delete_test_inventory(self, test_name):
-        """删除测试项目库存
-        
-        Args:
-            test_name: 测试项目名称
-            
-        Returns:
-            bool: 是否成功删除
-        """
-        with self.inventory_lock:
-            for i, test in enumerate(self.test_inventory['tests']):
-                if test['name'] == test_name:
-                    del self.test_inventory['tests'][i]
-                    self.logger.info(f"Deleted test inventory: {test_name}")
-                    return True
-            
-            self.logger.error(f"Test {test_name} not found in inventory")
-            return False
-    
-    def get_test_inventory(self):
-        """获取测试项目库存
-        
-        Returns:
-            dict: 测试项目库存
-        """
-        with self.inventory_lock:
-            return self.test_inventory.copy()
-    
-    def update_consumable_inventory(self, module_id, consumable_id, status):
-        """更新耗材库存
-        
-        Args:
-            module_id: 模块ID
-            consumable_id: 耗材ID
-            status: 状态（1: Green, 2: Yellow, 3: Red）
-            
-        Returns:
-            bool: 是否成功更新
-        """
-        with self.inventory_lock:
-            for module in self.consumable_inventory['modules']:
-                if module['id'] == module_id:
-                    for consumable in module['consumables']:
-                        if consumable['id'] == consumable_id:
-                            consumable['status'] = status
-                            self.logger.info(f"Updated consumable inventory: Module {module_id}, Consumable {consumable_id} - status: {status}")
-                            return True
-                    break
-            
-            self.logger.error(f"Consumable {consumable_id} not found in module {module_id}")
-            return False
-    
-    def add_consumable_inventory(self, module_id, consumable_id, status):
-        """添加耗材库存
-        
-        Args:
-            module_id: 模块ID
-            consumable_id: 耗材ID
-            status: 状态（1: Green, 2: Yellow, 3: Red）
-            
-        Returns:
-            bool: 是否成功添加
-        """
-        with self.inventory_lock:
-            for module in self.consumable_inventory['modules']:
-                if module['id'] == module_id:
-                    for cons in module['consumables']:
-                        if cons['id'] == consumable_id:
-                            self.logger.error(f"Consumable {consumable_id} already exists in module {module_id}")
-                            return False
-                    
-                    new_consumable = {
-                        'id': consumable_id,
-                        'status': status
-                    }
-                    module['consumables'].append(new_consumable)
-                    self.logger.info(f"Added consumable inventory: Module {module_id}, Consumable {consumable_id} - status: {status}")
-                    return True
-            
-            new_module = {
-                'id': module_id,
-                'consumables': [{'id': consumable_id, 'status': status}]
-            }
-            self.consumable_inventory['modules'].append(new_module)
-            self.logger.info(f"Added new module with consumable: Module {module_id}, Consumable {consumable_id} - status: {status}")
-            return True
-    
-    def delete_consumable_inventory(self, module_id, consumable_id):
-        """删除耗材库存
-        
-        Args:
-            module_id: 模块ID
-            consumable_id: 耗材ID
-            
-        Returns:
-            bool: 是否成功删除
-        """
-        with self.inventory_lock:
-            for i, module in enumerate(self.consumable_inventory['modules']):
-                if module['id'] == module_id:
-                    for j, cons in enumerate(module['consumables']):
-                        if cons['id'] == consumable_id:
-                            del module['consumables'][j]
-                            self.logger.info(f"Deleted consumable: Module {module_id}, Consumable {consumable_id}")
-                            
-                            if len(module['consumables']) == 0:
-                                del self.consumable_inventory['modules'][i]
-                                self.logger.info(f"Deleted empty module: {module_id}")
-                            return True
-            
-            self.logger.error(f"Consumable {consumable_id} not found in module {module_id}")
-            return False
-    
-    def get_consumable_inventory(self):
-        """获取耗材库存
-        
-        Returns:
-            dict: 耗材库存
-        """
-        with self.inventory_lock:
-            return self.consumable_inventory.copy()
-    
-    def get_status_summary(self):
-        """获取状态摘要
-        
-        Returns:
-            dict: 状态摘要
-        """
-        with self.status_lock:
-            return {
-                'automation_interface_status': self.automation_interface_status,
-                'instrument_process_status': self.instrument_process_status,
-                'lis_connection_status': self.lis_connection_status,
-                'on_board_tube_count': self.on_board_tube_count,
-                'completed_tube_count': self.completed_tube_count
-            }
-    
-    def add_to_queue(self, interface_position_index, carrier_occupancy, sample_id, sample_priority, tube_height, tube_diameter):
-        """添加样本到队列
-        
-        Args:
-            interface_position_index: 接口位置索引
-            carrier_occupancy: carrier占用类型
-            sample_id: 样本ID
-            sample_priority: 样本优先级
-            tube_height: 试管高度
-            tube_diameter: 试管直径
-            
-        Returns:
-            bool: 是否成功添加
-        """
-        with self.sample_lock:
-            if interface_position_index not in self.queues:
-                return False
-            
-            carrier_info = {
-                'carrier_occupancy': carrier_occupancy,
-                'sample_id': sample_id,
-                'sample_priority': sample_priority,
-                'tube_height': tube_height,
-                'tube_diameter': tube_diameter
-            }
-            
-            self.queues[interface_position_index].append(carrier_info)
-            
-            # 设置 ready_to_load 为 True，表示可以接收标本
-            self.ready_to_load[interface_position_index] = True
-            
-            self.logger.info(f"Added to queue IP{interface_position_index}: SampleID={sample_id}, Occupancy={carrier_occupancy}, ReadyToLoad=True")
-            return True
-    
-    def skip_from_queue(self, interface_position_index, carrier_occupancy, sample_id, in_queue):
-        """从队列中跳过样本
-        
-        Args:
-            interface_position_index: 接口位置索引
-            carrier_occupancy: carrier占用类型
-            sample_id: 样本ID
-            in_queue: 是否在队列中
-            
-        Returns:
-            bool: 是否成功跳过
-        """
-        with self.sample_lock:
-            if interface_position_index not in self.queues:
-                return False
-            
-            # 查找匹配的carrier并移除
-            for i, carrier in enumerate(self.queues[interface_position_index]):
-                if (carrier['sample_id'] == sample_id and 
-                    carrier['carrier_occupancy'] == carrier_occupancy):
-                    self.queues[interface_position_index].pop(i)
-                    self.logger.info(f"Skipped from queue IP{interface_position_index}: SampleID={sample_id}")
-                    return True
-            
-            return False
-    
-    def clear_queue(self, interface_position_index):
-        """清除队列
-        
-        Args:
+            target_sample_id: 要卸载的样本ID
             interface_position_index: 接口位置索引
             
         Returns:
-            bool: 是否成功清除
+            tuple: (unload_result, sample_status)
         """
-        with self.sample_lock:
-            if interface_position_index not in self.queues:
-                return False
-            
-            # 不清除锁定的carrier
-            if self.locked_carriers[interface_position_index] is not None:
-                self.logger.warning(f"Cannot clear queue IP{interface_position_index}: carrier is locked")
-                return False
-            
-            count = len(self.queues[interface_position_index])
-            self.queues[interface_position_index] = []
-            
-            self.logger.info(f"Cleared queue IP{interface_position_index}: {count} carriers removed")
-            return True
-    
-    def get_queue_info(self, interface_position_index):
-        """获取队列信息
-
-        Args:
-            interface_position_index: 接口位置索引
-
-        Returns:
-            list: 队列中的carrier列表
-        """
-        with self.sample_lock:
-            return self.queues.get(interface_position_index, []).copy()
-
-    def remove_sample_from_queue(self, sample_id, interface_position_index=None):
-        """从队列中删除样本信息
-
-        Args:
-            sample_id: 样本ID
-            interface_position_index: 接口位置索引（可选），0=IP0, 1=IP1
-                                       如果为None，则搜索所有队列
-
-        Returns:
-            bool: 是否成功删除
-        """
-        try:
-            # 注意：不在此方法内获取sample_lock，因为调用者（如process_load_unload）已经持有该锁
-            # 避免死锁问题
-            if interface_position_index is not None:
-                    # 从指定队列中删除
-                    if interface_position_index not in self.queues:
-                        self.logger.warning(f"Queue IP{interface_position_index} does not exist")
-                        return False
-
-                    queue = self.queues[interface_position_index]
-                    for i, carrier in enumerate(queue):
-                        if carrier.get('sample_id') == sample_id:
-                            queue.pop(i)
-                            self.logger.info(f"Sample {sample_id}: 已从IP{interface_position_index}队列中删除")
-                            return True
-
-                    self.logger.warning(f"Sample {sample_id}: 在IP{interface_position_index}队列中未找到")
-                    return False
-            else:
-                # 搜索所有队列
-                for ip_index, queue in self.queues.items():
-                    for i, carrier in enumerate(queue):
-                        if carrier.get('sample_id') == sample_id:
-                            queue.pop(i)
-                            self.logger.info(f"Sample {sample_id}: 已从IP{ip_index}队列中删除")
-                            return True
-
-                self.logger.warning(f"Sample {sample_id}: 在任何队列中都未找到")
-                return False
-
-        except Exception as e:
-            self.logger.error(f"从队列删除样本 {sample_id} 时发生错误: {str(e)}")
-            return False
-
-    def get_ready_to_load(self, interface_position_index=None):
-        """获取就绪装载状态
+        sample = self.samples[target_sample_id]
         
-        Args:
-            interface_position_index: 接口位置索引（可选），0=IP0, 1=IP1
-            
-        Returns:
-            int: 0=未就绪, 1=就绪
-        """
-        with self.sample_lock:
-            if interface_position_index is not None:
-                # 根据接口位置索引返回对应预设值
-                if interface_position_index == 0:
-                    return 1 if self.ready_to_load[0] else 0
-                elif interface_position_index == 1:
-                    return 1 if self.ready_to_load[1] else 0
-                else:
-                    return 0  # 无效索引返回未就绪
-            else:
-                # 保持向后兼容，返回整体就绪状态
-                return 1 if any(self.ready_to_load.values()) else 0
-    
-    def get_return_ready_count(self):
-        """获取可返回样本数量
+        # 确定unload_result状态
+        unload_result_status = self.get_load_unload_command_status(interface_position_index)
         
-        Returns:
-            int: 可返回样本数量
-        """
-        with self.sample_lock:
-            return self.return_ready_count
-    
-    def get_next_sample_to_unload(self):
-        """获取下一个要卸载的样本
+        # 标记样本为已卸载
+        sample['unloaded'] = True
+        sample_status = SampleProcessingStatus.PROCESSED_SUCCESSFULLY
         
-        Returns:
-            str: 样本ID，如果没有则返回空字符串
-        """
-        with self.sample_lock:
-            if self.return_ready_count > 0:
-                # 查找已完成且准备好UNLOAD的样本
-                for sid, sample in self.samples.items():
-                    if sample['status'] == 'completed' and 'unloaded' not in sample and sample.get('ready_for_unload', False):
-                        return sid
-            return ""
-    
-    def _process_sample_workflow_loop(self):
-        """样本工作流处理循环 - 单个线程处理所有样本的工作流
+        unload_result = LoadUnloadResult(sample_id=target_sample_id, status=unload_result_status)
         
-        从队列中获取样本ID，依次处理每个样本的工作流
-        避免为每个样本创建单独的线程
-        """
-        self.logger.info("样本工作流处理线程已启动")
+        # 根据status执行相应操作
+        if unload_result_status in [LoadUnloadCommandStatus.SUCCESS, LoadUnloadCommandStatus.ERROR_LOCK_CARRIER, LoadUnloadCommandStatus.ERROR_AUTOMATION_INTERFACE]:
+            self.return_ready_count -= 1
+            self.completed_tube_count -= 1
+            self.on_board_tube_count -= 1
+            
+            # 从内存中删除样本信息
+            if target_sample_id in self.samples:
+                del self.samples[target_sample_id]
+                self.logger.info(f"Sample {target_sample_id}: 已从内存中删除")
+            
+            # 从数据库中删除样本
+            self.repo.delete_sample(target_sample_id)
+            
+            # 从IP1队列中删除样本（如果存在）
+            self.remove_sample_from_queue(target_sample_id, interface_position_index=1)
         
-        while True:
-            try:
-                # 等待队列中有样本
-                self.sample_workflow_event.wait(timeout=1.0)
-                
-                with self.sample_workflow_lock:
-                    if not self.sample_workflow_queue:
-                        self.sample_workflow_event.clear()
-                        continue
-                    # 获取队列中的第一个样本
-                    sample_id = self.sample_workflow_queue.pop(0)
-                
-                # 处理样本工作流
-                self.logger.info(f"工作流线程开始处理样本: {sample_id}")
-                self._process_sample_workflow(sample_id)
-                
-            except Exception as e:
-                self.logger.error(f"样本工作流处理循环出错: {str(e)}")
-                import traceback
-                self.logger.error(f"Traceback: {traceback.format_exc()}")
-    
-    def _add_sample_to_workflow_queue(self, sample_id):
-        """将样本添加到工作流队列
+        self.logger.info(f"Sample {target_sample_id}: 已成功UNLOAD")
         
-        Args:
-            sample_id: 样本ID
-        """
-        with self.sample_workflow_lock:
-            # 检查样本是否已在队列中
-            if sample_id not in self.sample_workflow_queue:
-                self.sample_workflow_queue.append(sample_id)
-                self.sample_workflow_event.set()
-                self.logger.info(f"样本 {sample_id} 已添加到工作流队列，当前队列长度: {len(self.sample_workflow_queue)}")
-            else:
-                self.logger.warning(f"样本 {sample_id} 已在工作流队列中，跳过")
-    
-    def _schedule_workflow_step(self, sample_id, step_name, delay_seconds, step_func):
-        """调度工作流步骤 - 使用定时器替代time.sleep
-        
-        Args:
-            sample_id: 样本ID
-            step_name: 步骤名称
-            delay_seconds: 延迟秒数
-            step_func: 步骤执行函数
-        """
-        # 检查是否已经存在该步骤的定时器（避免重复调度）
-        with self.sample_timers_lock:
-            if sample_id in self.sample_timers and step_name in self.sample_timers[sample_id]:
-                self.logger.info(f"Sample {sample_id}: 工作流步骤 {step_name} 已经调度，跳过重复调度")
-                return
-        
-        def timer_callback():
-            try:
-                # 清除定时器记录
-                with self.sample_timers_lock:
-                    if sample_id in self.sample_timers and step_name in self.sample_timers[sample_id]:
-                        del self.sample_timers[sample_id][step_name]
-                # 执行步骤
-                step_func()
-            except Exception as e:
-                self.logger.error(f"Sample {sample_id}: 工作流步骤 {step_name} 执行出错: {str(e)}")
-                import traceback
-                self.logger.error(f"Traceback: {traceback.format_exc()}")
-        
-        # 创建定时器
-        timer = threading.Timer(delay_seconds, timer_callback)
-        timer.daemon = True
-        
-        # 记录定时器
-        with self.sample_timers_lock:
-            if sample_id not in self.sample_timers:
-                self.sample_timers[sample_id] = {}
-            self.sample_timers[sample_id][step_name] = timer
-        
-        # 启动定时器
-        timer.start()
-        self.logger.info(f"Sample {sample_id}: 已调度工作流步骤 {step_name}，延迟 {delay_seconds} 秒")
-    
-    def _cancel_sample_timers(self, sample_id):
-        """取消样本的所有定时器
-        
-        Args:
-            sample_id: 样本ID
-        """
-        with self.sample_timers_lock:
-            if sample_id in self.sample_timers:
-                for step_name, timer in self.sample_timers[sample_id].items():
-                    timer.cancel()
-                    self.logger.info(f"Sample {sample_id}: 已取消工作流步骤 {step_name} 的定时器")
-                del self.sample_timers[sample_id]
-    
-    def _workflow_step_lis_query(self, sample_id):
-        """工作流步骤1: 询问LIS工单
-        
-        Args:
-            sample_id: 样本ID
-        """
-        try:
-            self.logger.info(f"Sample {sample_id}: 开始执行LIS工单查询步骤")
-            
-            with self.sample_lock:
-                if sample_id not in self.samples:
-                    self.logger.warning(f"Sample {sample_id}: 样本不存在，跳过LIS查询")
-                    return
-                
-                # 检查样本是否已经有测试项目（通过receive_sample获得）
-                if 'tests' in self.samples[sample_id] and self.samples[sample_id]['tests']:
-                    existing_tests = self.samples[sample_id]['tests']
-                    self.logger.info(f"Sample {sample_id}: 样本已有测试项目 {existing_tests}，跳过LIS查询")
-                    # 直接生成结果
-                    self._schedule_workflow_step(
-                        sample_id,
-                        'generate_results',
-                        120,
-                        lambda: self._workflow_step_generate_results(
-                            sample_id, 
-                            existing_tests, 
-                            []
-                        )
-                    )
-                    return
-                
-                selected_tests = []
-                lis_query_success = False
-                
-                # 检查是否有LIS客户端实例
-                if hasattr(self, 'lis_client') and self.lis_client:
-                    # 调用LIS客户端的query_worklist方法查询工单
-                    self.logger.info(f"Sample {sample_id}: 使用真实ASTM协议询问LIS工单")
-                    
-                    # 调用get_apply方法获取测试订单
-                    selected_tests = self.lis_client.get_apply(sample_id)
-                    
-                    if selected_tests:
-                        self.logger.info(f"Sample {sample_id}: 收到LIS真实工单，测试项目: {selected_tests}")
-                        lis_query_success = True
-                    else:
-                        self.logger.warning(f"Sample {sample_id}: 未收到LIS工单，等待LIS恢复后重试")
-                        # LIS查询超时，不生成测试项目，稍后重试
-                        self._schedule_workflow_step(
-                            sample_id,
-                            'lis_query_retry',
-                            30,  # 30秒后重试
-                            lambda: self._workflow_step_lis_query(sample_id)
-                        )
-                        return
-                else:
-                    # 没有LIS客户端实例，等待LIS连接
-                    self.logger.warning(f"Sample {sample_id}: 没有LIS客户端实例，等待LIS连接后重试")
-                    self._schedule_workflow_step(
-                        sample_id,
-                        'lis_query_retry',
-                        30,  # 30秒后重试
-                        lambda: self._workflow_step_lis_query(sample_id)
-                    )
-                    return
-                
-                # 检查测试项目是否可以开展
-                valid_tests = []
-                invalid_tests = []
-                
-                # 将test_inventory['tests']列表转换为字典，便于查找
-                test_inventory_dict = {test['name']: test for test in self.test_inventory['tests']}
-                
-                for test in selected_tests:
-                    # 检查项目是否定义
-                    test_info = test_inventory_dict.get(test)
-                    if not test_info:
-                        invalid_tests.append((test, '未定义的测试项目'))
-                        continue
-                    
-                    # 检查试剂是否充足
-                    if test_info['count'] <= 0:
-                        invalid_tests.append((test, '试剂不足'))
-                        continue
-                    
-                    # 检查项目状态
-                    if test_info['status'] != 1:  # 状态不是Green
-                        invalid_tests.append((test, '项目状态异常'))
-                        continue
-                    
-                    # 项目可以开展
-                    valid_tests.append(test)
-                
-                # 更新样本的测试项目
-                self.samples[sample_id]['tests'] = valid_tests
-                self.samples[sample_id]['invalid_tests'] = invalid_tests
-                self.samples[sample_id]['lis_asked'] = True
-                
-                if valid_tests:
-                    self.logger.info(f"Sample {sample_id}: 有效测试项目: {valid_tests}")
-                
-                if invalid_tests:
-                    self.logger.warning(f"Sample {sample_id}: 无效测试项目: {invalid_tests}")
-                    
-                    # 对于无效项目，立即生成ERROR结果
-                    error_results = {}
-                    for test, reason in invalid_tests:
-                        error_results[test] = {
-                            'value': 'ERROR',
-                            'status': 'error',
-                            'timestamp': time.time(),
-                            'error_reason': reason,
-                            'unit': '',
-                            'flags': 'E'
-                        }
-                    
-                    # 更新样本结果
-                    self.samples[sample_id]['results'] = error_results
-                    self.samples[sample_id]['status'] = 'completed'
-                    
-                    # 标记样本为已完成
-                    self.samples[sample_id]['completed_time'] = time.time()
-                    
-                    # 通知LIS结果已生成
-                    if hasattr(self, 'result_callback') and callable(self.result_callback):
-                        try:
-                            self.result_callback(sample_id, error_results)
-                            self.logger.info(f"Sample {sample_id}: 已发送无效项目的ERROR结果给LIS")
-                        except Exception as e:
-                            self.logger.error(f"Error calling result callback: {str(e)}")
-                
-                # 记录最终的测试项目
-                self.logger.info(f"Sample {sample_id}: 最终测试项目: {valid_tests}")
-                
-                # 保存valid_tests和invalid_tests供下一步使用
-                has_valid_tests = len(valid_tests) > 0
-            
-            # 可选：如果有有效测试项目，异步生成结果（不影响UNLOAD流程）
-            # 注意：准备UNLOAD步骤已在 _process_sample_workflow 中调度（3分钟后）
-            if has_valid_tests:
-                self._schedule_workflow_step(
-                    sample_id,
-                    'generate_results',
-                    120,  # 2分钟后生成结果（在UNLOAD之后）
-                    lambda: self._workflow_step_generate_results(sample_id, valid_tests, invalid_tests)
-                )
-                
-        except Exception as e:
-            self.logger.error(f"Sample {sample_id}: LIS查询步骤出错: {str(e)}")
-            import traceback
-            self.logger.error(f"Traceback: {traceback.format_exc()}")
-    
-    def _workflow_step_generate_results(self, sample_id, valid_tests, invalid_tests):
-        """工作流步骤2: 生成测试结果
-        
-        注意：此方法不依赖于样本是否在内存中，即使样本已被UNLOAD，
-        也能根据传入的测试项目列表生成结果并发送给LIS。
-        
-        Args:
-            sample_id: 样本ID
-            valid_tests: 有效测试项目列表
-            invalid_tests: 无效测试项目列表
-        """
-        try:
-            self.logger.info(f"Sample {sample_id}: 开始执行结果生成步骤")
-            
-            # 生成随机测试结果（不依赖于样本是否在内存中）
-            results = {}
-            
-            # 创建测试项目字典以便查找
-            test_inventory_dict = {test['name']: test for test in self.test_inventory['tests']}
-            
-            # 使用测试项目字典来查找测试项目信息
-            for test in valid_tests:
-                # 为每个测试项目生成随机结果
-                test_info = test_inventory_dict.get(test, {})
-                results[test] = {
-                    'value': round(random.uniform(10, 100), 2),
-                    'status': 'completed',
-                    'timestamp': time.time(),
-                    'unit': test_info.get('unit', ''),
-                    'flags': ''
-                }
-            
-            # 合并无效测试项目的ERROR结果
-            if invalid_tests:
-                for test, reason in invalid_tests:
-                    results[test] = {
-                        'value': 'ERROR',
-                        'status': 'error',
-                        'timestamp': time.time(),
-                        'error_reason': reason,
-                        'unit': '',
-                        'flags': 'E'
-                    }
-            
-            # 详细记录生成的测试项目和结果
-            self.logger.info(f"Sample {sample_id}: 生成测试结果成功")
-            self.logger.info(f"Sample {sample_id}: 生成的测试项目: {list(results.keys())}")
-            for test_code, result in results.items():
-                self.logger.info(f"Sample {sample_id}: 测试项目 {test_code} = {result['value']} {result.get('unit', '')}")
-            
-            # 如果样本仍在内存中，更新样本状态
-            with self.sample_lock:
-                if sample_id in self.samples:
-                    self.samples[sample_id]['results'] = results
-                    self.samples[sample_id]['status'] = 'completed'
-                    self.samples[sample_id]['completed_time'] = time.time()
-                    self.logger.info(f"Sample {sample_id}: 已更新内存中的样本结果")
-                else:
-                    self.logger.info(f"Sample {sample_id}: 样本已从内存中移除，跳过内存状态更新")
-            
-            # 通知LIS结果已生成（不依赖于样本是否在内存中）
-            self.logger.info(f"Sample {sample_id}: 检查LIS客户端状态 - hasattr: {hasattr(self, 'lis_client')}, lis_client: {self.lis_client is not None if hasattr(self, 'lis_client') else 'N/A'}")
-            if hasattr(self, 'lis_client') and self.lis_client:
-                try:
-                    # 从results中提取测试项目列表
-                    test_items = list(results.keys())
-                    self.logger.info(f"Sample {sample_id}: 准备发送结果给LIS，测试项目: {test_items}")
-                    success, message = self.lis_client.send_result(sample_id, test_items)
-                    self.logger.info(f"Sample {sample_id}: 已发送结果给LIS, 状态: {success}, 消息: {message}")
-                    if success:
-                        self.logger.info(f"Sample {sample_id}: 发送给LIS的测试项目: {test_items}")
-                        for test_code in test_items:
-                            result = results.get(test_code, {})
-                            self.logger.info(f"Sample {sample_id}: 发送给LIS - {test_code} = {result.get('value')} {result.get('unit', '')}")
-                except Exception as e:
-                    self.logger.error(f"Error sending result to LIS: {str(e)}")
-            else:
-                self.logger.warning(f"Sample {sample_id}: LIS客户端未初始化或不可用，无法发送结果")
-            
-            # 结果生成完成，清理定时器记录
-            with self.sample_timers_lock:
-                if sample_id in self.sample_timers:
-                    del self.sample_timers[sample_id]
-                    
-        except Exception as e:
-            self.logger.error(f"Sample {sample_id}: 结果生成步骤出错: {str(e)}")
-            import traceback
-            self.logger.error(f"Traceback: {traceback.format_exc()}")
-    
-    def _workflow_step_ready_for_unload(self, sample_id):
-        """工作流步骤: 准备UNLOAD
-        
-        根据协议，LOAD之后3分钟即可准备UNLOAD，不依赖于LIS问询状态和结果。
-        
-        Args:
-            sample_id: 样本ID
-        """
-        try:
-            self.logger.info(f"Sample {sample_id}: 开始执行准备UNLOAD步骤（LOAD后3分钟）")
-            
-            with self.sample_lock:
-                if sample_id not in self.samples:
-                    self.logger.warning(f"Sample {sample_id}: 样本不存在，跳过准备UNLOAD")
-                    return
-                
-                # 更新样本状态为准备UNLOAD和completed
-                self.samples[sample_id]['ready_for_unload'] = True
-                self.samples[sample_id]['status'] = 'completed'
-                
-                # 增加已完成试管数量和可返回样本数量
-                # 注意：这里假设样本在3分钟后即视为完成，不等待实际结果生成
-                self.completed_tube_count += 1
-                self.return_ready_count += 1
-                
-                self.logger.info(f"Sample {sample_id}: 已准备好UNLOAD（不依赖LIS结果），completed_tube_count={self.completed_tube_count}, return_ready_count={self.return_ready_count}")
-            
-            # 发送Transfer Status Response通知LAS
-            if hasattr(self, 'las_server') and self.las_server:
-                try:
-                    # 发送IP0的状态
-                    self.las_server.send_transfer_status_response(
-                        interface_position_index=0,
-                        ready_to_load=self.get_ready_to_load(0),
-                        return_ready_count=self.return_ready_count
-                    )
-                    # 发送IP1的状态
-                    self.las_server.send_transfer_status_response(
-                        interface_position_index=1,
-                        ready_to_load=self.get_ready_to_load(1),
-                        return_ready_count=self.return_ready_count
-                    )
-                    self.logger.info(f"Sample {sample_id}: 已发送Transfer Status Response，return_ready_count={self.return_ready_count}")
-                except Exception as e:
-                    self.logger.error(f"Sample {sample_id}: 发送Transfer Status Response失败: {str(e)}")
-            
-            # 注意：不清理定时器记录，因为结果生成可能还在进行中
-            # 结果生成步骤会自己清理定时器
-                    
-        except Exception as e:
-            self.logger.error(f"Sample {sample_id}: 准备UNLOAD步骤出错: {str(e)}")
-            import traceback
-            self.logger.error(f"Traceback: {traceback.format_exc()}")
-    
-    def _process_sample_workflow(self, sample_id):
-        """处理标本完整工作流 - 使用定时器调度，避免阻塞线程
-        
-        流程（根据协议，UNLOAD不依赖于LIS结果）：
-        1. 标本LOAD后5秒，询问LIS工单（可选，异步执行，失败不影响后续步骤）
-        2. 标本LOAD后1分钟，准备UNLOAD（必须执行，不依赖LIS结果）
-        3. 标本LOAD后2分钟，生成测试结果（可选，异步执行）
-        
-        Args:
-            sample_id: 样本ID
-        """
-        try:
-            self.logger.info(f"Sample {sample_id}: 开始工作流处理（使用定时器调度，UNLOAD不依赖LIS结果）")
-            
-            # 步骤1: 调度5秒后询问LIS工单（可选，失败不影响UNLOAD）
-            self._schedule_workflow_step(
-                sample_id, 
-                'lis_query', 
-                5, 
-                lambda: self._workflow_step_lis_query(sample_id)
-            )
-            
-            # 步骤2: 调度1分钟后准备UNLOAD（必须执行，独立于LIS查询）
-            # 无论LIS查询成功或失败，1分钟后都必须准备UNLOAD
-            self._schedule_workflow_step(
-                sample_id,
-                'ready_for_unload',
-                60,  # 1分钟 = 60秒
-                lambda: self._workflow_step_ready_for_unload(sample_id)
-            )
-            
-        except Exception as e:
-            self.logger.error(f"Error processing sample workflow for {sample_id}: {str(e)}")
-    
-    def _get_db_connection(self):
-        """获取数据库连接
-        
-        Returns:
-            sqlite3.Connection: 数据库连接对象
-        """
-        db_dir = 'data'
-        db_path = os.path.join(db_dir, 'atellica.db')
-        return sqlite3.connect(db_path)
-    
-    def _insert_sample_to_db(self, sample_id, load_time):
-        """将样本插入数据库
-        
-        Args:
-            sample_id: 样本ID
-            load_time: 装载时间
-        """
-        try:
-            conn = self._get_db_connection()
-            cursor = conn.cursor()
-            
-            # 转换load_time为ISO格式
-            load_time_str = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(load_time))
-            
-            # 插入样本记录
-            cursor.execute('''
-                INSERT OR REPLACE INTO on_board_samples 
-                (sample_id, load_time)
-                VALUES (?, ?)
-            ''', (sample_id, load_time_str))
-            
-            conn.commit()
-            conn.close()
-            
-            self.logger.info(f"Inserted sample {sample_id} into database")
-            
-        except sqlite3.Error as e:
-            self.logger.error(f"Error inserting sample {sample_id} into database: {str(e)}")
-        except Exception as e:
-            self.logger.error(f"Unexpected error inserting sample {sample_id} into database: {str(e)}")
-    
-    def _delete_sample_from_db(self, sample_id):
-        """从数据库中删除样本
-        
-        Args:
-            sample_id: 样本ID
-        """
-        try:
-            conn = self._get_db_connection()
-            cursor = conn.cursor()
-            
-            # 删除样本记录
-            cursor.execute('''
-                DELETE FROM on_board_samples WHERE sample_id = ?
-            ''', (sample_id,))
-            
-            if cursor.rowcount > 0:
-                self.logger.info(f"Deleted sample {sample_id} from database")
-            
-            conn.commit()
-            conn.close()
-            
-        except sqlite3.Error as e:
-            self.logger.error(f"Error deleting sample {sample_id} from database: {str(e)}")
-        except Exception as e:
-            self.logger.error(f"Unexpected error deleting sample {sample_id} from database: {str(e)}")
-    
-    def _save_locked_carrier(self, interface_positions, sample_id, carrier_occupancy):
-        """持久化存储锁定状态到数据库
-        
-        Args:
-            interface_positions: 接口位置，格式为"IP0/IP1"
-            sample_id: 样本ID
-            carrier_occupancy: carrier状态
-        """
-        try:
-            conn = self._get_db_connection()
-            cursor = conn.cursor()
-            
-            # 检查记录是否存在
-            cursor.execute('SELECT interface_positions FROM locked_carrier_info WHERE interface_positions = ?', (interface_positions,))
-            existing_record = cursor.fetchone()
-            
-            if existing_record:
-                # 记录存在，执行更新操作
-                cursor.execute('''
-                    UPDATE locked_carrier_info 
-                    SET sample_id = ?, carrier_occupancy = ? 
-                    WHERE interface_positions = ?
-                ''', (sample_id, carrier_occupancy, interface_positions))
-            else:
-                # 记录不存在，执行插入操作
-                cursor.execute('''
-                    INSERT INTO locked_carrier_info (interface_positions, sample_id, carrier_occupancy)
-                    VALUES (?, ?, ?)
-                ''', (interface_positions, sample_id, carrier_occupancy))
-            
-            conn.commit()
-            conn.close()
-        except sqlite3.Error as e:
-            self.logger.error(f"Error saving locked carrier to database: {str(e)}")
-        except Exception as e:
-            self.logger.error(f"Unexpected error saving locked carrier to database: {str(e)}")
-    
-    def _delete_locked_carrier(self, interface_positions):
-        """从数据库中删除锁定状态记录
-        
-        Args:
-            interface_positions: 接口位置，格式为"IP0/IP1"
-        """
-        try:
-            conn = self._get_db_connection()
-            cursor = conn.cursor()
-            
-            # 基于主键执行删除操作
-            cursor.execute('DELETE FROM locked_carrier_info WHERE interface_positions = ?', (interface_positions,))
-            conn.commit()
-            conn.close()
-        except sqlite3.Error as e:
-            self.logger.error(f"Error deleting locked carrier from database: {str(e)}")
-        except Exception as e:
-            self.logger.error(f"Unexpected error deleting locked carrier from database: {str(e)}")
+        return unload_result, sample_status
     
     def process_load_unload(self, interface_position_index, carrier_occupancy, sample_id, tube_height, tube_diameter, elapsed_time):
         """处理装载/卸载请求
@@ -1563,32 +518,32 @@ class AtellicaCore:
             # 初始化结果
             load_result = None
             unload_result = None
-            sample_status = 0x00  # No Tube Unloaded
+            sample_status = SampleProcessingStatus.NO_TUBE_UNLOADED
             
             # 检查接口位置状态
             health_status = self.get_instrument_health()
             if interface_position_index >= health_status['interface_positions']:
                 # 接口位置不存在
-                load_result = {'sample_id': '', 'status': 5}  # Interface position is offline
+                load_result = LoadUnloadResult(sample_id='', status=LoadUnloadCommandStatus.INTERFACE_OFFLINE)
                 return load_result, unload_result, sample_status, self.on_board_tube_count, self.completed_tube_count, self.get_ready_to_load(interface_position_index), self.return_ready_count
             
             # 检查远程控制状态
             remote_status = health_status['remote_control_status'][interface_position_index]
             
             # 处理Load操作
-            if carrier_occupancy in [2, 3]:  # 有样本
-                if remote_status in [4, 3]:  # Loading Only or Exchange mode
+            if carrier_occupancy in [CarrierOccupancy.OCCUPIED, CarrierOccupancy.WITH_TUBE]:  # 有样本
+                if remote_status in [RemoteControlStatus.LOADING_ONLY, RemoteControlStatus.EXCHANGE]:  # Loading Only or Exchange mode
                     # 执行装载操作
                     if self.locked_carriers[interface_position_index] is None:
                         # 锁定carrier
-                        self.locked_carriers[interface_position_index] = {
-                            'sample_id': sample_id,
-                            'carrier_occupancy': carrier_occupancy
-                        }
+                        self.locked_carriers[interface_position_index] = LockedCarrier(
+                            sample_id=sample_id,
+                            carrier_occupancy=carrier_occupancy,
+                        )
                         
                         # 持久化存储锁定状态到数据库
                         interface_positions = f"IP{interface_position_index}"
-                        self._save_locked_carrier(interface_positions, sample_id, carrier_occupancy)
+                        self.repo.save_locked_carrier(interface_positions, sample_id, carrier_occupancy)
                         
                         # 从队列中获取并删除第一项数据
                         queue_sample_id = None
@@ -1606,27 +561,27 @@ class AtellicaCore:
                             sample = self.samples[sample_id]
                             if sample['status'] == 'received':
                                 sample['status'] = 'processing'
-                                sample_status = 0x01  # Sample Processed successfully
+                                sample_status = SampleProcessingStatus.PROCESSED_SUCCESSFULLY
                                 
                                 # 确定load_result['status']的值
                                 load_result_status = self.get_load_unload_command_status(interface_position_index)
                                 if queue_sample_id and queue_sample_id != sample_id:
-                                    load_result_status = 4
+                                    load_result_status = LoadUnloadCommandStatus.QUEUE_MISMATCH
                                 
-                                load_result = {'sample_id': sample_id, 'status': load_result_status}
+                                load_result = LoadUnloadResult(sample_id=sample_id, status=load_result_status)
                                 
                                 # 根据status执行相应操作
-                                if load_result_status == 1:
+                                if load_result_status == LoadUnloadCommandStatus.SUCCESS:
                                     self.on_board_tube_count += 1
                                 
                                 # 将样本信息插入数据库
                                 load_time = sample.get('load_time', time.time())
-                                self._insert_sample_to_db(sample_id, load_time)
+                                self.repo.insert_sample(sample_id, load_time)
                             else:
-                                load_result = {'sample_id': sample_id, 'status': 7}  # Instrument Skipped Loading
+                                load_result = LoadUnloadResult(sample_id=sample_id, status=LoadUnloadCommandStatus.INSTRUMENT_SKIPPED)
                                 
                                 # 确保其他状态值也有处理逻辑
-                                if load_result['status'] == 7:
+                                if load_result['status'] == LoadUnloadCommandStatus.INSTRUMENT_SKIPPED:
                                     self.logger.info(f"Instrument skipped loading for sample {sample_id}")
                         else:
                             # 样本不存在，创建新样本记录
@@ -1644,156 +599,64 @@ class AtellicaCore:
                             # 确定load_result['status']的值
                             load_result_status = self.get_load_unload_command_status(interface_position_index)
                             if queue_sample_id and queue_sample_id != sample_id:
-                                load_result_status = 4
+                                load_result_status = LoadUnloadCommandStatus.QUEUE_MISMATCH
                             
-                            load_result = {'sample_id': sample_id, 'status': load_result_status}
-                            sample_status = 0x01  # Sample Processed successfully
+                            load_result = LoadUnloadResult(sample_id=sample_id, status=load_result_status)
+                            sample_status = SampleProcessingStatus.PROCESSED_SUCCESSFULLY
                             
                             # 根据status执行相应操作
-                            if load_result_status == 1:
+                            if load_result_status == LoadUnloadCommandStatus.SUCCESS:
                                 self.on_board_tube_count += 1
                             
                             # 将样本信息插入数据库
-                            self._insert_sample_to_db(sample_id, current_time)
+                            self.repo.insert_sample(sample_id, current_time)
                             
                             # 将样本添加到工作流队列（使用单个工作线程处理，避免创建大量线程）
                             self._add_sample_to_workflow_queue(sample_id)
                     else:
                         # carrier已被锁定
-                        load_result = {'sample_id': sample_id, 'status': 2}  # Error: Lock Carrier in place
+                        load_result = LoadUnloadResult(sample_id=sample_id, status=LoadUnloadCommandStatus.ERROR_LOCK_CARRIER)
                 else:
                     # 远程控制状态不允许装载
-                    load_result = {'sample_id': sample_id, 'status': 6}  # Load Skipped
+                    load_result = LoadUnloadResult(sample_id=sample_id, status=LoadUnloadCommandStatus.SKIPPED)
             else:
                 # 空carrier
-                load_result = {'sample_id': '', 'status': 1}  # Success
+                load_result = LoadUnloadResult(sample_id='', status=LoadUnloadCommandStatus.SUCCESS)
                 
                 # 处理Unload操作
-                if remote_status in [5, 3]:  # Unloading Only or Exchange mode
+                if remote_status in [RemoteControlStatus.UNLOADING_ONLY, RemoteControlStatus.EXCHANGE]:
                     # 执行卸载操作
                     if self.locked_carriers[interface_position_index] is None:
                         # 锁定carrier用于卸载
-                        self.locked_carriers[interface_position_index] = {
-                            'sample_id': '',
-                            'carrier_occupancy': carrier_occupancy
-                        }
+                        self.locked_carriers[interface_position_index] = LockedCarrier(
+                            sample_id='',
+                            carrier_occupancy=carrier_occupancy,
+                        )
                         
                         # 持久化存储锁定状态到数据库
                         interface_positions = f"IP{interface_position_index}"
-                        self._save_locked_carrier(interface_positions, '', carrier_occupancy)
+                        self.repo.save_locked_carrier(interface_positions, '', carrier_occupancy)
                         
                         # 检查是否有样本需要卸载到空carrier
                         if self.return_ready_count > 0:
-                            # 优先使用传入的sample_id查找样本
-                            if sample_id and sample_id in self.samples:
-                                sample = self.samples[sample_id]
-                                if sample['status'] == 'completed' and 'unloaded' not in sample and sample.get('ready_for_unload', False):
-                                    # 确定unload_result['status']的值
-                                    unload_result_status = self.get_load_unload_command_status(interface_position_index)
-                                    
-                                    # 标记样本为已卸载
-                                    sample['unloaded'] = True
-                                    sample_status = 0x01  # Sample Processed successfully
-                                    
-                                    unload_result = {'sample_id': sample_id, 'status': unload_result_status}
-                                    
-                                    # 根据status执行相应操作
-                                    if unload_result_status in [1, 2, 3]:
-                                        self.return_ready_count -= 1
-                                        self.completed_tube_count -= 1
-                                        self.on_board_tube_count -= 1
-                                        
-                                        # 从内存中删除样本信息
-                                        if sample_id in self.samples:
-                                            del self.samples[sample_id]
-                                            self.logger.info(f"Sample {sample_id}: 已从内存中删除")
-                                        
-                                        # 从数据库中删除样本
-                                        self._delete_sample_from_db(sample_id)
-
-                                        # 从IP1队列中删除样本（如果存在）
-                                        self.remove_sample_from_queue(sample_id, interface_position_index=1)
-
-                                    self.logger.info(f"Sample {sample_id}: 已成功UNLOAD")
-                                else:
-                                    # 样本不存在或不符合条件，遍历查找
-                                    for sid, sample in self.samples.items():
-                                        if sample['status'] == 'completed' and 'unloaded' not in sample and sample.get('ready_for_unload', False):
-                                            # 确定unload_result['status']的值
-                                            unload_result_status = self.get_load_unload_command_status(interface_position_index)
-                                            
-                                            # 标记样本为已卸载
-                                            sample['unloaded'] = True
-                                            sample_status = 0x01  # Sample Processed successfully
-                                            
-                                            unload_result = {'sample_id': sid, 'status': unload_result_status}
-                                            
-                                            # 根据status执行相应操作
-                                            if unload_result_status in [1, 2, 3]:
-                                                self.return_ready_count -= 1
-                                                self.completed_tube_count -= 1
-                                                self.on_board_tube_count -= 1
-                                                
-                                                # 从内存中删除样本信息
-                                                if sid in self.samples:
-                                                    del self.samples[sid]
-                                                    self.logger.info(f"Sample {sid}: 已从内存中删除")
-                                                
-                                                # 从数据库中删除样本
-                                                self._delete_sample_from_db(sid)
-
-                                                # 从IP1队列中删除样本（如果存在）
-                                                self.remove_sample_from_queue(sid, interface_position_index=1)
-
-                                            self.logger.info(f"Sample {sid}: 已成功UNLOAD")
-                                            break
-                            else:
-                                # 没有传入sample_id或样本不存在，遍历查找
-                                for sid, sample in self.samples.items():
-                                    if sample['status'] == 'completed' and 'unloaded' not in sample and sample.get('ready_for_unload', False):
-                                        # 确定unload_result['status']的值
-                                        unload_result_status = self.get_load_unload_command_status(interface_position_index)
-                                        
-                                        # 标记样本为已卸载
-                                        sample['unloaded'] = True
-                                        sample_status = 0x01  # Sample Processed successfully
-                                        
-                                        unload_result = {'sample_id': sid, 'status': unload_result_status}
-                                        
-                                        # 根据status执行相应操作
-                                        if unload_result_status in [1, 2, 3]:
-                                            self.return_ready_count -= 1
-                                            self.completed_tube_count -= 1
-                                            self.on_board_tube_count -= 1
-                                            
-                                            # 从内存中删除样本信息
-                                            if sid in self.samples:
-                                                del self.samples[sid]
-                                                self.logger.info(f"Sample {sid}: 已从内存中删除")
-                                            
-                                            # 从数据库中删除样本
-                                            self._delete_sample_from_db(sid)
-
-                                            # 从IP1队列中删除样本（如果存在）
-                                            self.remove_sample_from_queue(sid, interface_position_index=1)
-
-                                        self.logger.info(f"Sample {sid}: 已成功UNLOAD")
-                                        break
+                            target_sid = self._find_unloadable_sample(sample_id)
+                            if target_sid:
+                                unload_result, sample_status = self._perform_unload(target_sid, interface_position_index)
                         else:
                             # 没有样本需要卸载
-                            unload_result = {'sample_id': '', 'status': 6}  # Unload Skipped
+                            unload_result = LoadUnloadResult(sample_id='', status=LoadUnloadCommandStatus.SKIPPED)
                     else:
                         # carrier已被锁定
-                        unload_result = {'sample_id': '', 'status': 2}  # Error: Lock Carrier in place
+                        unload_result = LoadUnloadResult(sample_id='', status=LoadUnloadCommandStatus.ERROR_LOCK_CARRIER)
                 else:
                     # 远程控制状态不允许卸载
-                    unload_result = {'sample_id': '', 'status': 6}  # Unload Skipped
+                    unload_result = LoadUnloadResult(sample_id='', status=LoadUnloadCommandStatus.SKIPPED)
             
             # 释放锁定的carrier
             if self.locked_carriers[interface_position_index] is not None:
                 # 从数据库中删除锁定状态记录
                 interface_positions = f"IP{interface_position_index}"
-                self._delete_locked_carrier(interface_positions)
+                self.repo.delete_locked_carrier(interface_positions)
                 # 释放锁定
                 self.locked_carriers[interface_position_index] = None
             
